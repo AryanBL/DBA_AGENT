@@ -43,13 +43,44 @@ HELP = """**Commands**
 `/delete` Delete selected session · `/help` Show commands
 
 Enter sends. Shift+Enter inserts a newline. Ctrl+B toggles the sidebar.
+Type / to see commands, use Up/Down to select, and press Tab to complete. Esc hides suggestions.
 Use Copy on a message to copy its text; generated commands have separate copy buttons.
 """
 
 
+COMMANDS = (
+    "/new", "/sessions", "/continue", "/review", "/revise", "/approve",
+    "/sql", "/execute-sql", "/sql-commands", "/verify-sqlite", "/delete", "/help",
+)
+
+
 class Composer(TextArea):
     BINDINGS = [Binding("enter", "send", "Send", priority=True),
-                Binding("shift+enter", "newline", "New line", show=False, priority=True)]
+                Binding("shift+enter", "newline", "New line", show=False, priority=True),
+                Binding("tab", "complete_command", "Complete command", show=False, priority=True),
+                Binding("down", "next_command", show=False, priority=True),
+                Binding("up", "previous_command", show=False, priority=True),
+                Binding("escape", "dismiss_commands", show=False, priority=True)]
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in {"complete_command", "next_command", "previous_command", "dismiss_commands"}:
+            try:
+                return self.app.query_one("#command-suggestions", OptionList).display
+            except NoMatches:
+                return False
+        return super().check_action(action, parameters)
+
+    def action_complete_command(self) -> None:
+        self.app.complete_command()
+
+    def action_next_command(self) -> None:
+        self.app.query_one("#command-suggestions", OptionList).action_cursor_down()
+
+    def action_previous_command(self) -> None:
+        self.app.query_one("#command-suggestions", OptionList).action_cursor_up()
+
+    def action_dismiss_commands(self) -> None:
+        self.app.query_one("#command-suggestions", OptionList).display = False
 
     def action_send(self) -> None:
         self.app.action_send()
@@ -226,6 +257,7 @@ class Workspace(App):
     #busy { height: 1; display: none; color: #68d5bf; }
     #composer-box { height: 9; margin: 0 3 1 3; padding: 0 1; border: round #3c6c65; background: #1b2229; }
     #composer-box:focus-within { border: round #68d5bf; }
+    #command-suggestions { display: none; height: auto; max-height: 8; margin: 0 3; border: round #3c6c65; background: #1b2229; }
     #input-hint { height: 1; color: #68d5bf; }
     #composer { height: 1fr; border: none; background: #1b2229; }
     #input-bottom { height: 1; }
@@ -279,18 +311,50 @@ class Workspace(App):
                         yield Static("Design your next database.", id="welcome-title")
                         yield Static("Describe a system below or resume a saved session.\n\nRequirements → interview → relational design → SQL\n\nType /help for commands.", id="welcome-copy")
                 yield LoadingIndicator(id="busy")
+                yield OptionList(id="command-suggestions")
                 with Vertical(id="composer-box"):
                     yield Static("NEW SESSION · Describe your database system", id="input-hint")
                     yield Composer(id="composer", soft_wrap=True)
                     with Horizontal(id="input-bottom"):
-                        yield Static("Enter send · Shift+Enter newline · /help", id="shortcuts")
+                        yield Static("Enter send · Shift+Enter newline · / commands · Tab complete", id="shortcuts")
                         yield Button("Send ↵", id="send")
         yield Footer()
 
     async def on_mount(self) -> None:
+        self.query_one("#command-suggestions", OptionList).can_focus = False
         self.refresh_sessions()
         self.set_interval(1, self.refresh_usage)
         self.query_one(Composer).focus()
+
+    @on(TextArea.Changed, "#composer")
+    def suggest_commands(self) -> None:
+        composer = self.screen_stack[0].query_one(Composer)
+        listing = self.screen_stack[0].query_one("#command-suggestions", OptionList)
+        prefix = composer.text.lstrip()
+        matches = [command for command in COMMANDS if command.startswith(prefix)] if (
+            prefix.startswith("/") and not any(char.isspace() for char in prefix)
+        ) else []
+        listing.clear_options()
+        listing.add_options(matches)
+        listing.display = bool(matches)
+        if matches:
+            listing.highlighted = 0
+
+    def complete_command(self) -> None:
+        listing = self.query_one("#command-suggestions", OptionList)
+        if not listing.display or listing.highlighted is None:
+            return
+        command = str(listing.get_option_at_index(listing.highlighted).prompt)
+        composer = self.query_one(Composer)
+        leading = composer.text[:len(composer.text) - len(composer.text.lstrip())]
+        composer.load_text(leading + command + " ")
+        composer.move_cursor(composer.document.end)
+        listing.display = False
+        composer.focus()
+
+    @on(OptionList.OptionSelected, "#command-suggestions")
+    def select_command(self) -> None:
+        self.complete_command()
 
     def refresh_usage(self) -> None:
         if self.session:
