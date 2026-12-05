@@ -16,6 +16,19 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def atomic_write(path: Path, content: str) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 class StateError(ValueError):
     """Invalid transition or persisted state."""
 
@@ -61,6 +74,7 @@ class Session:
     approval_version: int | None = None
     revision_history: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    pending_model: dict[str, Any] = field(default_factory=dict)
 
     def touch(self) -> None:
         self.updated_at = now()
@@ -261,17 +275,7 @@ class SessionStore:
     def save(self, session: Session) -> Path:
         session.touch()
         destination = self.path_for(session.session_id)
-        fd, temporary = tempfile.mkstemp(prefix=f".{session.session_id}.", dir=self.root)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(session.to_dict(), handle, indent=2, ensure_ascii=False)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, destination)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        atomic_write(destination, json.dumps(session.to_dict(), indent=2, ensure_ascii=False) + "\n")
         return destination
 
     def load(self, session_id: str) -> Session:

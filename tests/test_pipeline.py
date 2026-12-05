@@ -174,6 +174,89 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(StateError):
             agent.generate_sql(session.session_id)
 
+    def test_interrupted_assessment_reuses_the_saved_answer_round(self):
+        intake = {"actors": [], "entities": [], "processes": [], "requirements": [], "ambiguities": []}
+        question = "How many customers?"
+        agent, _ = self.service([intake, {"questions": [question]}])
+        session = agent.create("Customers place orders.")
+        submitted = []
+
+        def interrupt(url, key, body, timeout):
+            submitted.append(body)
+            raise KeyboardInterrupt()
+
+        agent.llm.transport = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            agent.answer(session.session_id, {question: "1000"})
+        self.assertEqual(agent.get(session.session_id).interview_rounds[0]["answers"], {question: "1000"})
+
+        def assess(url, key, body, timeout):
+            self.assertEqual(body, submitted[0])
+            return json.dumps({**self.assessment, "ready": False, "questions": ["What is peak concurrency?"]})
+
+        restarted = AgentService(self.cfg, LLMClient(self.cfg, assess))
+        resumed = restarted.advance(session.session_id)
+        self.assertEqual(len(resumed.interview_rounds), 1)
+        self.assertEqual(resumed.pending_questions, ["What is peak concurrency?"])
+        self.assertEqual(resumed.pending_model, {})
+
+    def test_interrupted_revision_resends_saved_request_after_restart(self):
+        agent, session = self.through_design()
+        request = "Use integer cents for order amounts."
+        submitted = []
+
+        def interrupt(url, key, body, timeout):
+            submitted.append(body)
+            raise KeyboardInterrupt()
+
+        agent.llm.transport = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            agent.revise(session.session_id, request)
+        saved = agent.get(session.session_id)
+        self.assertEqual(saved.active_version, 1)
+        self.assertEqual(saved.pending_model["payload"]["request"], request)
+
+        def revise(url, key, body, timeout):
+            self.assertEqual(body, submitted[0])
+            return json.dumps({"requirements": REQUIREMENTS, "design": model(), "reason": "Use cents."})
+
+        restarted = AgentService(self.cfg, LLMClient(self.cfg, revise))
+        revised = restarted.advance(session.session_id)
+        self.assertEqual(revised.active_version, 2)
+        self.assertEqual(revised.pending_model, {})
+        self.assertEqual([item["request"] for item in revised.revision_history], [request])
+
+    def test_interrupted_sql_repair_resends_the_patch_input_after_restart(self):
+        agent, session = self.through_design()
+        agent.approve(session.session_id)
+        submitted = []
+
+        def interrupt_repair(url, key, body, timeout):
+            submitted.append(body)
+            if len(submitted) == 1:
+                invalid = {**self.sql, "seed_sql": self.sql["seed_sql"].replace("25.40", "-1")}
+                return json.dumps(invalid)
+            raise KeyboardInterrupt()
+
+        agent.llm.transport = interrupt_repair
+        with self.assertRaises(KeyboardInterrupt):
+            agent.generate_sql(session.session_id)
+        saved = agent.get(session.session_id)
+        self.assertEqual(saved.state, Stage.APPROVED)
+        self.assertEqual(saved.pending_model["stage"], "sql_repair")
+        self.assertNotIn("schema.sql", saved.design.artifacts)
+
+        def repair(url, key, body, timeout):
+            self.assertEqual(body, submitted[1])
+            statement = self.sql["seed_sql"].split(";")[1].strip() + ";"
+            return json.dumps({"patches": {"seed:2": statement}})
+
+        restarted = AgentService(self.cfg, LLMClient(self.cfg, repair))
+        generated = restarted.advance(session.session_id)
+        self.assertEqual(generated.state, Stage.SQL_GENERATED)
+        self.assertEqual(generated.pending_model, {})
+        self.assertEqual(restarted.verify_sqlite(session.session_id)["counts"], {"customers": 2, "orders": 3})
+
     def test_interactive_cli_resumes_and_generates_sql_files(self):
         intro = {
             "actors": ["Customer"], "entities": ["customer", "order"],

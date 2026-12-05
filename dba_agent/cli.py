@@ -13,7 +13,9 @@ from .session import Stage, StateError
 
 def show(session) -> None:
     print(f"Session: {session.session_id}\nStage: {session.state.value}\nVersion: {session.active_version}")
-    if session.state == Stage.INTERVIEWING and session.pending_questions:
+    if session.pending_model:
+        print(f"Saved model input. Run continue {session.session_id} to resend it.")
+    elif session.state == Stage.INTERVIEWING and session.pending_questions:
         print("\nPending interview questions:")
         for i, question in enumerate(session.pending_questions, 1):
             print(f"  {i}. {question}")
@@ -61,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command is None and not sys.stdin.isatty():
         parser.error("choose a command or use 'interactive' to open the workspace")
+    session_id = getattr(args, "session_id", None)
     try:
         agent = AgentService(Config.from_env())
         if args.command in (None, "interactive"):
@@ -73,7 +76,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "usage":
             print(json.dumps(analyze(agent.config.output_dir / "llm-calls.jsonl"), indent=2))
         elif args.command == "new":
-            show(agent.create(args.description))
+            session_id = agent.start(args.description).session_id
+            show(agent.advance(session_id))
         elif args.command == "continue":
             show(agent.advance(args.session_id))
         elif args.command == "status":
@@ -98,6 +102,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "verify-sqlite":
             print(json.dumps(agent.verify_sqlite(args.session_id), indent=2))
         return 0
+    except KeyboardInterrupt:
+        if args.command in {"new", "continue", "answer", "revise", "sql"} and session_id:
+            print(f"\nInterrupted. Resume with dba-agent continue {session_id}.", file=sys.stderr)
+        return 130
     except (StateError, ValueError, OSError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

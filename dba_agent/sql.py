@@ -10,6 +10,12 @@ from typing import Any
 from .session import StateError
 
 
+class SQLExecutionError(StateError):
+    def __init__(self, message: str, **sql_details: Any):
+        super().__init__(message)
+        self.sql_details = sql_details
+
+
 def validate_sql_artifacts(schema: str, seed: str, tables: list[str]) -> None:
     """Conservative lexical coverage: not a full dialect parser or semantic proof."""
     if not isinstance(schema, str) or not isinstance(seed, str) or not schema.strip() or not seed.strip():
@@ -110,10 +116,10 @@ def execute_sqlite(schema: str, seed: str, tables: list[str], design: dict[str, 
                    database: Path | None = None) -> dict[str, int]:
     """Execute and check seed in memory or in a user-selected SQLite file."""
     with sqlite_connection(database) as connection:
-        connection.executescript(schema)
+        _execute_sqlite_script(connection, "schema.sql", schema)
         if design is not None:
             _check_sqlite_structure(connection, design)
-        connection.executescript(seed)
+        _execute_sqlite_script(connection, "seed.sql", seed)
         counts = {table: connection.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] for table in tables}
         if not all(counts.values()):
             raise StateError(f"empty tables after seeding: {[table for table, count in counts.items() if count == 0]}")
@@ -121,3 +127,11 @@ def execute_sqlite(schema: str, seed: str, tables: list[str], design: dict[str, 
         if violations:
             raise StateError(f"SQLite foreign-key violations: {violations}")
         return counts
+
+
+def _execute_sqlite_script(connection: sqlite3.Connection, file: str, source: str) -> None:
+    try:
+        connection.executescript(source)
+    except sqlite3.Error as exc:
+        raise SQLExecutionError(f"SQLite execution failed: {exc}", file=file, database_error=str(exc),
+                                database_error_code=getattr(exc, "sqlite_errorname", None)) from exc

@@ -85,6 +85,8 @@ Use the activation path for your environment (`venv` or `.venv`). The full-scree
 
 Answer interview questions in the composer. Each conversation message has a Copy button, and generated SQL commands have separate copy buttons. When a design is ready, select a file to preview it, type a revision request, or use `/approve`. After approval, use `/sql` to generate both files. Set `DBA_AGENT_SQL_USER` and `DBA_AGENT_SQL_PASSWORD` in `.env` for server databases, then restart the app. Run `/execute-sql` to start a fresh container, create a database and login, and apply both files. The app displays the database and container names. Use `/sql-commands` after a successful container run to show the commands for listing tables and previewing rows again. For SQLite, `/execute-sql` creates a database file beside the SQL files. Use `/execute-sql CONTAINER DATABASE USER` or `/execute-sql DATABASE_FILE` to select an existing server target or a specific SQLite path. `/verify-sqlite` runs an in-memory check. `/continue` resumes an interrupted model stage. `/help` lists all commands.
 
+While the model is working, press Esc or select **Stop**. The session keeps the last completed stage and the submitted input. Select the session and enter `/continue` to send that input to the model again, including after an app restart. For individual CLI commands, press Ctrl+C and use `dba-agent continue SESSION_UUID`. Stopping disconnects the local request. The provider may still finish processing it.
+
 Use `dba-agent interactive` to open the workspace explicitly. The individual commands below also work for scripts and direct session access.
 
 To delete one saved session, use its UUID from the resume list:
@@ -134,12 +136,13 @@ Execution runs `schema.sql` first and `seed.sql` after the schema succeeds. Auto
 
 `python -m dba_agent.cli continue SESSION_UUID` resumes an interrupted LLM stage. `answer --json answers.json` accepts an object whose keys **exactly** match the displayed question texts.
 
-## Example generated folder layout
+## Session output and execution traces
 
 ```text
 .dba_agent/sessions/<uuid>.json         # durable session state
 output/
   llm-calls.jsonl                       # every LLM attempt and response/error
+  token-usage-per-second.jsonl
   sql-validation.jsonl                  # SQL validation errors, if any
   <uuid>/
     changelog.md
@@ -155,7 +158,53 @@ output/
     v2/                                 # appears following a revision
       ... six revised Markdown files
       schema.sql / seed.sql             # regenerated only after v2 approval
+    trace/
+      manifest.json
+      01_intake/call_001/
+      02_interview/
+        round_001/
+          questions/call_001/
+          answers.json
+          assessment/call_001/
+          result.json
+        round_002/
+          questions/source.json
+          answers.json
+          assessment/call_001/
+          result.json
+      03_dbms_selection/call_001/
+      04_design/call_001/
+      05_revision/call_001/
+      06_sql/v1/
+        run_001/
+          result.json
+          generation/
+            call_001/
+            schema.sql
+            seed.sql
+            scripts.json
+          validation/
+            attempt_001/{result.json,error.json}
+            attempt_002/result.json
+          repairs/
+            attempt_001/
+              call_001/
+              patches.json
+              seed_after.sql
+              validation_result.json
+          final/scripts.json
+        execution/attempt_001/result.json
 ```
+
+Trace folders appear as the workflow reaches each step. The manifest identifies the session, trace format version, and stage folders. References between trace files are relative to the session's `trace/` directory. Paths under `published_artifacts` are the application paths of the generated files.
+
+**LLM calls.** Open any `call_NNN/input.json` for the prompt text, the structured user payload, and the actual request body, including all messages in order and any retry correction. `output.json` contains raw content, parsed response fields, provider token usage when available, and separate parsing and validation errors. `metadata.json` has the timestamps, duration, prompt hash, cache status, validation outcome, and retry link. A cache hit retains the original raw content and records zero new provider tokens. `result.json` shows what the service did with the response, including the state, version, and artifact paths when applicable. Call numbers are local to the directory that contains them. An attempt interrupted by process exit can have input and in-progress metadata with no output. Resuming the session allocates a new call directory.
+
+**Interview rounds.** In `02_interview/round_NNN/`, follow `questions/call_NNN/` or the `assessment_call` reference in `questions/source.json`. The latter points to the assessment of the preceding round when that response supplied the follow-up questions. `answers.json` shows the answers as persisted. Open `assessment/` to see the summary actually sent for assessment. The round's `result.json` shows the updated summary, pending questions, and completion outcome, including a stop at the configured maximum.
+
+**SQL generation, validation, and repair.** Open `06_sql/vN/run_NNN/generation/` for the initial scripts and model call. In `validation/attempt_NNN/`, `result.json` records the DBMS, checks performed, and scripts used. On failure, `error.json` contains the exact engine diagnostic when available, its classification, the failed statement, and the related SQL selected for repair. Statement indexes are zero-based. Editable IDs such as `seed:2` use one-based statement numbers. Open `repairs/attempt_NNN/call_NNN/` for the full or follow-up repair prompt and response. The repair's `patches.json` links the triggering validation and both script snapshots, and lists the returned IDs, modified IDs, and patch application error if any. Unchanged scripts reuse the previous snapshot. `validation_result.json` links to the revalidation or records why it was skipped. Validation and repair directories count independently. `workflow_attempt` ties them to the same loop iteration. `final/scripts.json` links the validated snapshots and published SQL paths. Explicit execution and SQLite verification are recorded in `execution/attempt_NNN/` with the target, file paths, and counts or error when available.
+
+**Configuration and retention.** Tracing uses `DBA_AGENT_OUTPUT_DIR` and is enabled automatically. There are no new settings. Older sessions start producing traces when they resume relevant work. Trace files redact configured credentials and common credential formats, and contain the remaining workflow data, including prompts, answers, and SQL. Keep the output directory private. Session deletion retains traces with the generated files. If a trace file cannot be written, the application emits a warning and continues the underlying operation.
 
 ## Design and extension points
 
@@ -164,6 +213,7 @@ output/
 - `dba_agent/model.py`: structured DBMS/design validation.
 - `dba_agent/config.py`: environment-based settings.
 - `dba_agent/llm.py`: provider adapter, prompt file loading, JSON response parsing, per-attempt logs.
+- `dba_agent/trace.py`: per-session trace paths, artifact writing, snapshots, and credential redaction.
 - `dba_agent/service.py`: orchestration, checkpoint/retry, revision and SQL pipeline.
 - `dba_agent/render.py`: deterministic file output and Mermaid diagrams.
 - `dba_agent/sql.py`, `dba_agent/sql_validation.py`, and `dba_agent/sql_statements.py` handle SQLite execution, conflict detection, and statement-level repairs.
@@ -184,7 +234,7 @@ To support another API protocol, create a new transport adapter implementing the
 python -m unittest discover -v
 ```
 
-The test suite uses an injected scripted model (not a real LLM) and validates actual SQLite DDL/DML execution inside an in-memory database. It also checks reloading state, guard conditions, follow-up requirement, revision invalidation, failed-model rollback, and repair-loop behavior. See `tests/test_pipeline.py` for the complete runnable offline example.
+The test suite uses an injected scripted model and validates actual SQLite DDL/DML execution inside an in-memory database. It also checks reloading state, guard conditions, follow-up requirement, revision invalidation, failed-model rollback, and repair-loop behavior. See `tests/test_pipeline.py` for the complete runnable offline example and `tests/test_trace.py` for exact request comparisons, failure and cache traces, session isolation, hard-exit recovery, and a real SQLite validation failure followed by repairs.
 
 ## Assignment tracking
 

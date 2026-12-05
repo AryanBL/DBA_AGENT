@@ -34,8 +34,8 @@ class Config:
     state_dir: Path = Path(".dba_agent/sessions")
     output_dir: Path = Path("output")
     prompt_dir: Path = Path(__file__).resolve().parent / "prompts"
-    timeout: int = 60
-    llm_attempts: int = 2
+    timeout: int = 120
+    llm_attempts: int = 3
     max_interview_rounds: int = 6
     max_sql_attempts: int = 3
     cache_enabled: bool = True

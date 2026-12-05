@@ -13,12 +13,15 @@ from .sql_statements import CREATE_TABLE, INSERT, QUALIFIED, REFERENCES, split_s
 
 class SQLConflict(StateError):
     def __init__(self, message: str, file: str, statement: int | None = None, *,
-                 table: str | None = None, related: tuple[str, ...] = ()):
+                 table: str | None = None, related: tuple[str, ...] = (),
+                 database_error: str | None = None, error_code: str | int | None = None):
         super().__init__(message)
         self.file = file
         self.statement = statement
         self.table = table
         self.related = related
+        self.database_error = database_error
+        self.error_code = error_code
 
 
 _UNSAFE_VALIDATION = re.compile(
@@ -143,26 +146,48 @@ class SQLArtifacts:
             context["table_design"] = next((t for t in design["tables"] if t["name"].casefold() == table), {})
         return context
 
-    def apply(self, response: dict[str, Any], editable: list[str]) -> None:
+    def conflict_details(self, conflict: SQLConflict, context: dict[str, Any]) -> dict[str, Any]:
+        index = conflict.statement
+        failed = None if index is None else self.statements[conflict.file][index]
+        related = set(conflict.related)
+        for key in context["statements"]:
+            file, number = key.split(":")
+            table = self.statements[file][int(number) - 1].table
+            if table is not None and table != context.get("table"):
+                related.add(table)
+        return {"message": str(conflict), "file": f"{conflict.file}.sql",
+                "database_error": conflict.database_error, "database_error_code": conflict.error_code,
+                "statement_index": index, "statement_id": f"{conflict.file}:{index + 1}" if failed else None,
+                "failed_statement": failed.text if failed else None, "table": context.get("table"),
+                "related_tables": sorted(related), "related_statements": context["statements"],
+                "editable": context["editable"]}
+
+    def apply(self, response: dict[str, Any], editable: list[str]) -> list[str]:
         patches = response.get("patches")
         if (not isinstance(patches, dict) or not patches or not set(patches) <= set(editable) or
                 not all(isinstance(value, str) for value in patches.values())):
             raise StateError("Return a patches object with SQL strings for one or more editable IDs.")
         sources = self.sources.copy()
+        modified = []
         for file, statements in self.statements.items():
             for index, statement in reversed(list(enumerate(statements, start=1))):
                 key = f"{file}:{index}"
                 if key in patches:
                     source = sources[file]
-                    sources[file] = source[:statement.start] + patches[key].strip() + source[statement.end:]
+                    replacement = patches[key].strip()
+                    sources[file] = source[:statement.start] + replacement + source[statement.end:]
+                    if replacement != statement.text:
+                        modified.append(key)
             if fragment := patches.get(f"append:{file}", "").strip():
                 sources[file] += "\n" + fragment
+                modified.append(f"append:{file}")
         if sources == self.sources:
             raise StateError("The patch did not change either script.")
         for file, source in sources.items():
             if source != self.sources[file]:
                 self.statements[file] = split_sql(source, self.dbms)
         self.sources = sources
+        return sorted(modified)
 
 
 def _quote(name: str) -> str:
@@ -250,7 +275,8 @@ def validate_sqlite_seed(artifacts: SQLArtifacts, tables: list[str]) -> None:
                             index = violations_by_insert.get(violation, index)
                     elif str(exc) == "FOREIGN KEY constraint failed" and table:
                         related = _sqlite_fk_parents(connection, table, statement.text)
-                    raise SQLConflict(f"{file}.sql: {exc}", file, index, table=table, related=related) from exc
+                    raise SQLConflict(f"{file}.sql: {exc}", file, index, table=table, related=related,
+                                      database_error=str(exc), error_code=getattr(exc, "sqlite_errorname", None)) from exc
             if connection.in_transaction:
                 raise SQLConflict(f"{file}.sql leaves a transaction open", file, len(statements) - 1)
             if file == "schema":

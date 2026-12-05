@@ -18,6 +18,7 @@ from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import Button, Footer, Input, LoadingIndicator, OptionList, RichLog, Static, TextArea
 
+from .cancellation import ModelAborted, ModelCancellation, model_cancellation
 from .service import AgentService
 from .session import Session, Stage
 
@@ -44,6 +45,7 @@ HELP = """**Commands**
 
 Enter sends. Shift+Enter inserts a newline. Ctrl+B toggles the sidebar.
 Type / to see commands, use Up/Down to select, and press Tab to complete. Esc hides suggestions.
+While the model is working, press Esc or select Stop. Use /continue to resend the saved input.
 Use Copy on a message to copy its text; generated commands have separate copy buttons.
 """
 
@@ -262,7 +264,8 @@ class Workspace(App):
     #composer { height: 1fr; border: none; background: #1b2229; }
     #input-bottom { height: 1; }
     #shortcuts { width: 1fr; color: #939faa; }
-    #send { min-width: 10; width: 10; height: 1; min-height: 1; border: none; background: #29433f; color: #a4f2df; }
+    #send, #stop { min-width: 10; width: 10; height: 1; min-height: 1; border: none; background: #29433f; color: #a4f2df; }
+    #stop { display: none; }
     Footer { background: #171c22; }
     Confirm, Preview, SQLConnection { align: center middle; background: #000000 65%; }
     #confirm-box { width: 65; height: auto; padding: 2; border: round #68d5bf; background: #1b2229; }
@@ -279,7 +282,8 @@ class Workspace(App):
     #preview-content { height: 1fr; background: #171c22; }
     """
     BINDINGS = [Binding("ctrl+n", "new_session", "New"), Binding("ctrl+b", "sidebar", "Sidebar"),
-                Binding("ctrl+l", "sessions", "Sessions"), Binding("ctrl+q", "quit", "Quit")]
+                Binding("ctrl+l", "sessions", "Sessions"), Binding("ctrl+q", "quit", "Quit"),
+                Binding("escape", "stop", show=False, priority=True)]
 
     def __init__(self, agent: AgentService):
         super().__init__()
@@ -290,6 +294,7 @@ class Workspace(App):
         self.answers: dict[str, str] = {}
         self.busy = False
         self.submitting = False
+        self.cancellation: ModelCancellation | None = None
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
@@ -318,6 +323,7 @@ class Workspace(App):
                     with Horizontal(id="input-bottom"):
                         yield Static("Enter send · Shift+Enter newline · / commands · Tab complete", id="shortcuts")
                         yield Button("Send ↵", id="send")
+                        yield Button("Stop Esc", id="stop")
         yield Footer()
 
     async def on_mount(self) -> None:
@@ -404,6 +410,8 @@ class Workspace(App):
             for revision in session.revision_history:
                 await self.message("user", revision["request"])
                 await self.message("assistant", revision["reason"])
+            if session.pending_model.get("stage") == "revision":
+                await self.message("user", session.pending_model["payload"]["request"])
         self.query_one("#stage", Static).update(Text(f"{session.state.value.replace('_', ' ')}  /  v{session.active_version}  /  {session.dbms_choice.get('selected', 'DBMS pending')}"))
         self.query_one("#session-info", Static).update(Text(f"Session\n{session.session_id}"))
         self.artifacts = sorted(session.design.artifacts.items())
@@ -413,7 +421,9 @@ class Workspace(App):
         if self.artifacts:
             files.highlighted = 0
         hint = "Use /continue to resume this stage"
-        if session.state == Stage.INTERVIEWING and session.pending_questions:
+        if session.pending_model:
+            hint = "SAVED MODEL INPUT · Use /continue to resume"
+        elif session.state == Stage.INTERVIEWING and session.pending_questions:
             unanswered = [q for q in session.pending_questions if q not in self.answers]
             if unanswered:
                 hint = f"INTERVIEW · Round {len(session.interview_rounds) + 1} · Answer {len(self.answers) + 1}/{len(session.pending_questions)}"
@@ -443,6 +453,8 @@ class Workspace(App):
 
     @on(OptionList.OptionSelected, "#files")
     def preview_file(self, event: OptionList.OptionSelected) -> None:
+        if self.cancellation is not None:
+            return
         name, filename = self.artifacts[event.option_index]
         try:
             self.push_screen(Preview(name, Path(filename).read_text(encoding="utf-8")))
@@ -508,17 +520,26 @@ class Workspace(App):
             return
         await self.message("user", text)
         if self.session is None:
-            self.operation("Reading requirements…", lambda: self.agent.create(text))
+            try:
+                session = self.agent.start(text)
+            except OSError as exc:
+                await self.message("error", str(exc))
+                return
+            self.session = session
+            self.operation("Reading requirements…", lambda: self.agent.advance(session.session_id), abortable=True)
+        elif self.session.pending_model:
+            await self.message("assistant", "Use `/continue` to resend the saved input.")
         elif self.session.state == Stage.INTERVIEWING and self.session.pending_questions:
             question = next(q for q in self.session.pending_questions if q not in self.answers)
             self.answers[question] = text
             if len(self.answers) == len(self.session.pending_questions):
                 answers = dict(self.answers)
-                self.operation("Assessing answers and preparing the design…", lambda: self.agent.answer(self.session.session_id, answers))
+                self.operation("Assessing answers and preparing the design…",
+                               lambda: self.agent.answer(self.session.session_id, answers), abortable=True)
             else:
                 await self.show_session(self.session)
         elif self.session.state in (Stage.DESIGN_READY, Stage.APPROVED, Stage.SQL_GENERATED):
-            self.operation("Revising the design…", lambda: self.agent.revise(self.session.session_id, text))
+            self.operation("Revising the design…", lambda: self.agent.revise(self.session.session_id, text), abortable=True)
         else:
             await self.message("assistant", "Use `/continue` to finish the saved stage.")
 
@@ -539,13 +560,13 @@ class Workspace(App):
             if self.answers:
                 await self.message("assistant", "Finish the current answer round first.")
             else:
-                self.operation("Resuming the workflow…", lambda: self.agent.advance(self.session.session_id))
+                self.operation("Resuming the workflow…", lambda: self.agent.advance(self.session.session_id), abortable=True)
         elif command == "/revise" and argument.strip():
             if self.session.state not in (Stage.DESIGN_READY, Stage.APPROVED, Stage.SQL_GENERATED):
                 await self.message("error", "A completed design is required before revision.")
                 return
             await self.message("user", argument)
-            self.operation("Revising the design…", lambda: self.agent.revise(self.session.session_id, argument))
+            self.operation("Revising the design…", lambda: self.agent.revise(self.session.session_id, argument), abortable=True)
         elif command == "/approve":
             if self.session.state != Stage.DESIGN_READY:
                 await self.message("error", "Approval requires a completed design.")
@@ -557,7 +578,7 @@ class Workspace(App):
             if self.session.state != Stage.APPROVED:
                 await self.message("error", "Approve the current design before generating SQL.")
                 return
-            self.operation("Generating SQL files…", lambda: self.agent.generate_sql(self.session.session_id))
+            self.operation("Generating SQL files…", lambda: self.agent.generate_sql(self.session.session_id), abortable=True)
         elif command == "/execute-sql":
             await self.execute_sql_command(self.session, argument)
         elif command == "/sql-commands":
@@ -617,16 +638,32 @@ class Workspace(App):
             f"\n\nList tables\n\n```sh\n{commands['list_tables']}\n```"
             f"\n\nPreview up to 10 rows\n\n```sh\n{commands['preview_rows']}\n```", commands)
 
-    def operation(self, label: str, call: Callable, deleting: bool = False) -> None:
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "stop":
+            return self.cancellation is not None
+        return super().check_action(action, parameters)
+
+    @on(Button.Pressed, "#stop")
+    def action_stop(self) -> None:
+        if self.cancellation is not None:
+            self.cancellation.abort()
+            self.query_one("#stop", Button).disabled = True
+            self.query_one("#input-hint", Static).update("Stopping model work…")
+
+    def operation(self, label: str, call: Callable, deleting: bool = False, *, abortable: bool = False) -> None:
         self.busy = True
+        self.cancellation = ModelCancellation() if abortable else None
         self.query_one("#busy").display = True
         self.query_one("#input-hint", Static).update(label)
         self.query_one(Composer).disabled = True
         self.query_one("#send", Button).disabled = True
+        self.query_one("#send", Button).display = not abortable
+        self.query_one("#stop", Button).display = abortable
         self.perform(call, deleting)
 
     @work(group="service")
     async def perform(self, call: Callable, deleting: bool) -> None:
+        token = model_cancellation.set(self.cancellation)
         try:
             result = await asyncio.to_thread(call)
             self.answers = {}
@@ -662,11 +699,19 @@ class Workspace(App):
                 except (ValueError, OSError):
                     pass
             self.refresh_sessions()
-            await self.message("error", str(exc))
+            if isinstance(exc, ModelAborted):
+                await self.message("assistant", "Model work stopped. Use `/continue` to resend the saved input.")
+            else:
+                await self.message("error", str(exc))
         finally:
+            model_cancellation.reset(token)
             self.busy = False
+            self.cancellation = None
             self.query_one("#busy").display = False
             self.query_one(Composer).disabled = False
+            self.query_one("#stop", Button).display = False
+            self.query_one("#stop", Button).disabled = False
+            self.query_one("#send", Button).display = True
             self.query_one("#send", Button).disabled = False
             self.query_one(Composer).focus()
 

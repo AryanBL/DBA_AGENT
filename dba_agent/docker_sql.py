@@ -11,6 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from .session import StateError
+from .sql import SQLExecutionError
 from .sql_statements import CREATE_TABLE, split_sql
 
 
@@ -153,10 +154,13 @@ def _run_sql_files(schema: Path, seed: Path, command: list[str], environment: di
                 completed = subprocess.run(command, stdin=script, capture_output=True, text=True,
                                            env=environment, timeout=180, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise StateError(f"{label} could not finish: {exc}. seed.sql was not run if schema.sql failed.") from exc
+            raise SQLExecutionError(f"{label} could not finish: {exc}. seed.sql was not run if schema.sql failed.",
+                                    file=label) from exc
         if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).replace(password, "[REDACTED]").strip()[-2000:]
-            raise StateError(f"{label} failed in {Path(client).name} (exit {completed.returncode}): {detail}")
+            diagnostic = (completed.stderr or completed.stdout).replace(password, "[REDACTED]")
+            detail = diagnostic.strip()[-2000:]
+            raise SQLExecutionError(f"{label} failed in {Path(client).name} (exit {completed.returncode}): {detail}",
+                                    file=label, database_error=diagnostic, exit_code=completed.returncode)
 
 
 def _query(command: list[str], env: dict[str, str], source: str) -> subprocess.CompletedProcess[str]:

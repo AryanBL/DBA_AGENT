@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from .docker_sql import _docker, database_client, database_command, local_database_image
 from .session import StateError
+from .sql import SQLExecutionError
 from .sql_validation import SQLArtifacts, SQLConflict
 
 
@@ -36,7 +37,7 @@ def _execution_script(artifacts: SQLArtifacts, file: str, marker: str) -> tuple[
 
 
 def _native_error(dbms: str, file: str, result: subprocess.CompletedProcess[str],
-                  marker: str, locations: list[tuple[int, int]]) -> SQLConflict | None:
+                  marker: str, locations: list[tuple[int, int]], password: str = "") -> SQLConflict | None:
     batch = 0
     if dbms == "PostgreSQL":
         error = re.search(r"^psql:/dev/stdin:(\d+): (?:ERROR|PANIC):\s*(.*)", result.stderr, re.M | re.S)
@@ -54,7 +55,13 @@ def _native_error(dbms: str, file: str, result: subprocess.CompletedProcess[str]
         candidates = [(index, start) for index, (group, start) in enumerate(locations) if group == batch]
         if candidates:
             index = next((index for index, start in reversed(candidates) if start <= line), candidates[0][0])
-            return SQLConflict(f"{file}.sql: {error[2].strip()[:1500]}", file, index)
+            diagnostic, message = result.stderr, error[2].strip()[:1500]
+            if password:
+                diagnostic = diagnostic.replace(password, "[REDACTED]")
+                message = message.replace(password, "[REDACTED]")
+            code = re.match(r"(?:ERROR|Msg) (\d+)", error[0])
+            return SQLConflict(f"{file}.sql: {message}", file, index,
+                               database_error=diagnostic, error_code=code[1] if code else None)
     return None
 
 
@@ -65,7 +72,8 @@ def _mysql_data_warning(artifacts: SQLArtifacts, file: str, output: str) -> SQLC
     for index, echo in enumerate(echoes):
         end = echoes[index + 1].start() if index + 1 < len(echoes) else len(output)
         if warning := warnings.search(output, echo.end(), end):
-            return SQLConflict(f"{file}.sql: {warning[1]}", file, min(index, len(artifacts.statements[file]) - 1))
+            return SQLConflict(f"{file}.sql: {warning[1]}", file, min(index, len(artifacts.statements[file]) - 1),
+                               database_error=warning[0])
     return None
 
 
@@ -96,9 +104,14 @@ class DockerSeedValidator:
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise StateError(f"{self.dbms} SQL validation did not finish in the disposable container.") from exc
 
-    def _tool_error(self, action: str, result: subprocess.CompletedProcess[str]) -> StateError:
-        detail = (result.stderr or result.stdout).strip().replace(self.password, "[REDACTED]")
-        return StateError(f"{self.dbms} SQL validation could not {action}: {detail[-1000:] or result.returncode}")
+    def _tool_error(self, action: str, result: subprocess.CompletedProcess[str], *,
+                    file: str | None = None) -> StateError:
+        diagnostic = (result.stderr or result.stdout).replace(self.password, "[REDACTED]")
+        detail = diagnostic.strip()
+        return SQLExecutionError(
+            f"{self.dbms} SQL validation could not {action}: {detail[-1000:] or result.returncode}",
+            file=file, database_error=diagnostic, exit_code=result.returncode,
+        )
 
     def validate(self, artifacts: SQLArtifacts, tables: list[str]) -> None:
         self.attempt += 1
@@ -112,9 +125,9 @@ class DockerSeedValidator:
             source, locations = _execution_script(artifacts, file, marker)
             result = self._run(database, source)
             if result.returncode:
-                if conflict := _native_error(self.dbms, file, result, marker, locations):
+                if conflict := _native_error(self.dbms, file, result, marker, locations, self.password):
                     raise conflict
-                raise self._tool_error(f"run {file}.sql", result)
+                raise self._tool_error(f"run {file}.sql", result, file=f"{file}.sql")
             if self.dbms == "MySQL/MariaDB" and (conflict := _mysql_data_warning(artifacts, file, result.stdout)):
                 raise conflict
 
