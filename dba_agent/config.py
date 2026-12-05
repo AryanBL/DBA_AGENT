@@ -40,6 +40,8 @@ class Config:
     max_sql_attempts: int = 3
     cache_enabled: bool = True
     sql_validation_image: str = ""
+    connect_timeout: int = 15
+    reasoning_effort: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -48,6 +50,9 @@ class Config:
             if result < 1:
                 raise ValueError(f"{name} must be >= 1")
             return result
+        effort = os.getenv("DBA_AGENT_REASONING_EFFORT", "").strip().lower()
+        if effort not in {"", "none", "low", "medium", "high"}:
+            raise ValueError("DBA_AGENT_REASONING_EFFORT must be none, low, medium, or high")
         return cls(
             base_url=os.getenv("DBA_AGENT_BASE_URL", cls.base_url),
             model=os.getenv("DBA_AGENT_MODEL", cls.model),
@@ -63,4 +68,6 @@ class Config:
             max_sql_attempts=number("DBA_AGENT_MAX_SQL_ATTEMPTS", 3),
             cache_enabled=os.getenv("DBA_AGENT_CACHE_ENABLED", "1").lower() not in {"0", "false", "no"},
             sql_validation_image=os.getenv("DBA_AGENT_SQL_VALIDATION_IMAGE", "").strip(),
+            connect_timeout=number("DBA_AGENT_CONNECT_TIMEOUT", cls.connect_timeout),
+            reasoning_effort=effort,
         )

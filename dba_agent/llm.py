@@ -5,6 +5,7 @@ import json
 import hashlib
 import http.client
 import math
+import socket
 from copy import deepcopy
 from concurrent.futures import Future
 from contextvars import copy_context
@@ -12,10 +13,12 @@ import re
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import Lock, Thread, local
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from .cancellation import ModelAborted, check_model_cancellation, model_cancellation
 from .config import Config
@@ -29,6 +32,29 @@ class LLMError(RuntimeError):
 
 class NetworkError(LLMError):
     pass
+
+
+class RateLimitError(NetworkError):
+    def __init__(self, retry_after: int | None):
+        self.retry_after = retry_after
+        hint = (f"The gateway requested a wait of {retry_after}s." if retry_after is not None
+                else "Try again after the gateway's rate limit resets.")
+        super().__init__(f"Gateway rate limit (HTTP 429). {hint}")
+
+
+def _retry_after_seconds(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        return max(0, int(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0, math.ceil((retry_at - datetime.now(timezone.utc)).total_seconds()))
+        except (ValueError, OverflowError):
+            return None
 
 
 def compact_json(value: Any) -> str:
@@ -49,7 +75,10 @@ def parse_json(text: str) -> dict[str, Any]:
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as exc:
-        raise LLMError(f"model did not return valid JSON: {exc}") from exc
+        # A model can emit a complete object followed by a duplicate closing brace.
+        if exc.msg != "Extra data" or value[exc.pos:] != "}":
+            raise LLMError(f"model did not return valid JSON: {exc}") from exc
+        parsed = json.loads(value[:exc.pos])
     if not isinstance(parsed, dict):
         raise LLMError("model response must be one JSON object")
     return parsed
@@ -61,29 +90,97 @@ def append_jsonl(path: Path, value: dict[str, Any]) -> None:
         fh.write(json.dumps(value, ensure_ascii=False, default=str) + "\n")
 
 
-class _AbortableConnection:
+class _ConnectionTimeout(TimeoutError):
+    pass
+
+
+class _ModelConnection:
+    def __init__(self, *args, response_timeout: int, diagnostics: dict[str, Any], **kwargs):
+        super().__init__(*args, **kwargs)
+        self.response_timeout = response_timeout
+        self.diagnostics = diagnostics
+
+    def connect(self):
+        self.diagnostics.update(phase="connection_setup", connection_host=self.host.rsplit("@", 1)[-1],
+                                connection_port=self.port)
+        try:
+            super().connect()
+        except TimeoutError as exc:
+            raise _ConnectionTimeout(str(exc)) from exc
+        self.sock.settimeout(self.response_timeout)
+        self.diagnostics["phase"] = "request_send"
+
     def getresponse(self):
+        self.diagnostics["phase"] = "response_headers"
         # urllib transfers ownership of this socket to the response body.
-        model_cancellation.get().watch_socket(self.sock)
+        cancellation = model_cancellation.get()
+        if cancellation is not None:
+            cancellation.watch_socket(self.sock)
         return super().getresponse()
 
 
-class _HTTPConnection(_AbortableConnection, http.client.HTTPConnection):
+class _HTTPConnection(_ModelConnection, http.client.HTTPConnection):
     pass
 
 
-class _HTTPSConnection(_AbortableConnection, http.client.HTTPSConnection):
-    pass
+class _HTTPSConnection(_ModelConnection, http.client.HTTPSConnection):
+    def connect(self):
+        if self._tunnel_host:
+            return super().connect()
+
+        # socket.create_connection tries each address until TCP connects. If
+        # that address stalls during TLS, try another before sending HTTP.
+        create_connection = self._create_connection
+        peer = None
+
+        def remember_peer(*args):
+            nonlocal peer
+            connection = create_connection(*args)
+            peer = connection.getpeername()[0]
+            self.diagnostics.update(phase="tls_handshake", peer_address=peer)
+            return connection
+
+        self._create_connection = remember_peer
+        try:
+            super().connect()
+        except _ConnectionTimeout:
+            if peer is None:
+                raise
+            check_model_cancellation()
+            addresses = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+            alternate = next((address[0] for *_, address in addresses if address[0] != peer), None)
+            if alternate is None:
+                raise
+
+            def connect_to_alternate(address, timeout, source_address):
+                connection = create_connection((alternate, address[1]), timeout, source_address)
+                self.diagnostics.update(phase="tls_handshake", peer_address=alternate)
+                return connection
+
+            self.diagnostics["alternate_address_tried"] = True
+            self._create_connection = connect_to_alternate
+            super().connect()
+        finally:
+            self._create_connection = create_connection
 
 
-class _HTTPHandler(urllib.request.HTTPHandler):
+class _ModelHandler:
+    def __init__(self, response_timeout: int, diagnostics: dict[str, Any]):
+        super().__init__()
+        self.response_timeout = response_timeout
+        self.diagnostics = diagnostics
+
+
+class _HTTPHandler(_ModelHandler, urllib.request.HTTPHandler):
     def http_open(self, request):
-        return self.do_open(_HTTPConnection, request)
+        return self.do_open(_HTTPConnection, request, response_timeout=self.response_timeout,
+                            diagnostics=self.diagnostics)
 
 
-class _HTTPSHandler(urllib.request.HTTPSHandler):
+class _HTTPSHandler(_ModelHandler, urllib.request.HTTPSHandler):
     def https_open(self, request):
-        return self.do_open(_HTTPSConnection, request, context=self._context)
+        return self.do_open(_HTTPSConnection, request, context=self._context,
+                            response_timeout=self.response_timeout, diagnostics=self.diagnostics)
 
 
 class LLMClient:
@@ -113,6 +210,9 @@ class LLMClient:
         return value
 
     def _http(self, url: str, api_key: str, body: dict[str, Any], timeout: int) -> str:
+        host = urlsplit(url).hostname
+        diagnostics = {"gateway_host": host, "phase": "request_setup"}
+        self._provider.diagnostics = diagnostics
         data = json.dumps(body).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         # Kilo permits anonymous requests to eligible free models. Other
@@ -125,21 +225,43 @@ class LLMClient:
             headers=headers,
             method="POST",
         )
-        opener = (urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler()).open
-                  if model_cancellation.get() is not None else urllib.request.urlopen)
+        connect_timeout = min(timeout, self.config.connect_timeout)
+        opener = urllib.request.build_opener(_HTTPHandler(timeout, diagnostics), _HTTPSHandler(timeout, diagnostics))
         try:
-            with opener(req, timeout=timeout) as response:
+            with opener.open(req, timeout=connect_timeout) as response:
                 self._provider.status = getattr(response, "status", None)
-                payload = json.loads(response.read().decode("utf-8"))
+                diagnostics["phase"] = "response_body"
+                response_body = response.read()
+            diagnostics["phase"] = "provider_json"
+            payload = json.loads(response_body.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise LLMError("provider response must be an object")
             self._provider.usage = payload.get("usage") or {}
-            return payload["choices"][0]["message"]["content"]
+            content = payload["choices"][0]["message"]["content"]
+            diagnostics["phase"] = "complete"
+            return content
         except urllib.error.HTTPError as exc:
             self._provider.status = exc.code
+            diagnostics["phase"] = "http_status"
+            if exc.code == 429:
+                with exc:
+                    retry_after = _retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+                raise RateLimitError(retry_after) from None
             raise NetworkError(self.redact(f"model call failed: {exc}")) from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
-            raise NetworkError(self.redact(f"model call failed: {exc}")) from None
+        except OSError as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            diagnostics.update(error_type=type(reason).__name__, errno=getattr(reason, "errno", None))
+            if isinstance(reason, socket.gaierror):
+                diagnostics["phase"] = "dns"
+            if isinstance(reason, _ConnectionTimeout):
+                message = (f"gateway connection to {host} timed out during setup "
+                           f"(socket timeout {connect_timeout}s): {reason}. "
+                           "Check network access to the configured gateway.")
+            elif isinstance(reason, TimeoutError):
+                message = f"gateway request to {host} timed out after connecting (socket timeout {timeout}s)"
+            else:
+                message = f"gateway request to {host} failed: {exc}"
+            raise NetworkError(self.redact(message)) from None
         except (KeyError, IndexError, ValueError, TypeError) as exc:
             raise LLMError(self.redact(f"invalid provider response: {exc}")) from None
 
@@ -154,22 +276,23 @@ class LLMClient:
         future = Future()
 
         def send() -> None:
-            self._provider.usage, self._provider.status = {}, None
+            self._provider.usage, self._provider.status, self._provider.diagnostics = {}, None, None
             response = error = None
             try:
                 cancellation.check()
                 response = self.transport(*args)
             except BaseException as exc:
                 error = exc
-            future.set_result((response, error, self._provider.usage, self._provider.status))
+            future.set_result((response, error, self._provider.usage, self._provider.status, self._provider.diagnostics))
 
         Thread(target=copy_context().run, args=(send,), daemon=True).start()
         while True:
             cancellation.check()
             try:
-                response, error, self._provider.usage, self._provider.status = future.result(timeout=0.05)
+                response, error, usage, status, diagnostics = future.result(timeout=0.05)
             except TimeoutError:
                 continue
+            self._provider.usage, self._provider.status, self._provider.diagnostics = usage, status, diagnostics
             cancellation.check()
             if error is not None:
                 raise error
@@ -185,7 +308,8 @@ class LLMClient:
         prompt_path = self.config.prompt_dir / f"{prompt}.txt"
         trace_input = {"session_id": session_id, "stage": stage, "prompt_filename": prompt_path.name,
                        "user_payload": payload, "model": self.config.model,
-                       "generation_parameters": {"temperature": 0}, "timeout_seconds": self.config.timeout}
+                       "generation_parameters": {"temperature": 0.5}, "timeout_seconds": self.config.timeout,
+                       "connect_timeout_seconds": min(self.config.timeout, self.config.connect_timeout)}
         if trace_call:
             trace_input.update(trace_call.context)
         prompt_started, prompt_clock = now(), monotonic()
@@ -204,12 +328,15 @@ class LLMClient:
             raise
         body = {
             "model": self.config.model,
-            "temperature": 0,
+            "temperature": 0.5,
             "messages": [
                 {"role": "system", "content": instructions},
                 {"role": "user", "content": compact_json(payload)},
             ],
         }
+        if self.config.reasoning_effort:
+            body["reasoning_effort"] = self.config.reasoning_effort
+        trace_input["generation_parameters"] = {key: value for key, value in body.items() if key not in {"model", "messages"}}
         url = self.config.base_url.rstrip("/") + "/chat/completions"
         fingerprint = hashlib.sha256(compact_json({"url": url, "body": body, "stage": stage,
             "prompt": prompt, "context": cache_context,
@@ -217,6 +344,8 @@ class LLMClient:
         last_error = ""
         validation_error = None
         previous_call = None
+        attempt = 0
+        rate_limited = False
         for attempt in range(1, self.config.llm_attempts + 1):
             started_at, started = now(), monotonic()
             sent_body = compact_json(body)
@@ -228,10 +357,11 @@ class LLMClient:
             phase = "provider"
             status = "in_progress"
             retrying = False
+            retry_delay = None
             cache_entry = self.cache.get(fingerprint) if self.config.cache_enabled and not bypass_cache else None
             cached = cache_entry is not None
             cache_status = "hit" if cached else "miss" if self.config.cache_enabled else "disabled"
-            self._provider.usage, self._provider.status = {}, None
+            self._provider.usage, self._provider.status, self._provider.diagnostics = {}, None, None
             check = validation_name or (getattr(validator, "__name__", type(validator).__name__) if validator else None)
             validation = {"check": check, "status": "not_run" if validator else "not_configured"}
             if trace_call:
@@ -279,13 +409,23 @@ class LLMClient:
                 error = last_error = self.redact(str(exc))
                 status = f"{error_kind}_error" if phase != "provider" or error_kind == "network" else "provider_error"
                 retrying = attempt < self.config.llm_attempts
+                rate_limited = isinstance(exc, RateLimitError)
+                if rate_limited:
+                    error_kind = "rate_limit"
+                    status = "rate_limit_error"
+                    retry_delay = exc.retry_after
+                    if retry_delay is None:
+                        retry_delay = 30 * 2 ** min(attempt - 1, 2)
+                    retrying = retrying and retry_delay <= 120
+                elif error_kind == "network" and self._provider.status is None:
+                    retry_delay = 2 ** min(attempt - 1, 3)
                 if validation["status"] == "running":
                     validation.update(status="failed", error=error)
                 if error_kind == "validation":
                     validation_error = exc
                 self.cache.pop(fingerprint, None)
-                # Only JSON/validation repair needs corrective context. Network retries reuse the exact body.
-                if error_kind != "network":
+                # Only JSON/validation repair needs corrective context.
+                if error_kind not in {"network", "rate_limit"}:
                     body["messages"] = body["messages"][:2] + [{"role": "user", "content":
                         "Correct the previous response. Return valid JSON satisfying the schema. Error: " + error}]
             except (ModelAborted, KeyboardInterrupt) as exc:
@@ -301,6 +441,10 @@ class LLMClient:
                     validation.update(status="failed", error=error)
                 raise
             finally:
+                duration = monotonic() - started
+                retry = {"will_retry": retrying}
+                if retrying and retry_delay is not None:
+                    retry["delay_seconds"] = retry_delay
                 usage = self._provider.usage if isinstance(self._provider.usage, dict) else {}
                 input_count = usage.get("prompt_tokens", usage.get("input_tokens"))
                 output_count = usage.get("completion_tokens", usage.get("output_tokens"))
@@ -317,12 +461,14 @@ class LLMClient:
                     trace_call.write("output.json", {
                         "status": status, "raw_content": original_raw, "parsed_response": parsed,
                         "provider_usage": usage, "http_status": self._provider.status, "accounting": accounting,
+                        "gateway": self._provider.diagnostics,
                         "error": error, "parsing_error": error if phase == "parsing" else None,
                         "validation_error": validation.get("error"),
                     })
-                    trace_metadata["retry"]["will_retry"] = retrying
+                    trace_metadata["retry"].update(retry)
                     trace_call.write("metadata.json", {**trace_metadata, "completed_at": now(),
-                                     "duration_seconds": monotonic() - started, "status": status,
+                                     "duration_seconds": duration, "status": status,
+                                     "gateway": self._provider.diagnostics,
                                      "validation": validation})
                     previous_call = trace_call.path
                 record = redact_log({
@@ -330,6 +476,11 @@ class LLMClient:
                     "stage": stage,
                     "prompt": prompt,
                     "attempt": attempt,
+                    "status": status,
+                    "duration_seconds": duration,
+                    "http_status": self._provider.status,
+                    "gateway": self._provider.diagnostics,
+                    "retry": retry,
                     "model": self.config.model,
                     "input": payload,
                     "output": raw,
@@ -352,6 +503,14 @@ class LLMClient:
                         "timestamp": second, "session_id": session_id,
                         **accounting,
                     })
-        if validation_error is not None:
+            if not retrying:
+                break
+            if retry_delay:
+                cancellation = model_cancellation.get()
+                if cancellation is None:
+                    sleep(retry_delay)
+                else:
+                    cancellation.wait(retry_delay)
+        if validation_error is not None and not rate_limited:
             raise type(validation_error)(self.redact(str(validation_error))) from None
-        raise LLMError(f"{stage} failed after {self.config.llm_attempts} attempt(s): {last_error}")
+        raise LLMError(f"{stage} failed after {attempt} attempt(s): {last_error}")

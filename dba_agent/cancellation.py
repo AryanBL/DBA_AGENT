@@ -32,6 +32,10 @@ class ModelCancellation:
         if self._aborted.is_set():
             raise ModelAborted("Model work stopped.")
 
+    def wait(self, seconds: float) -> None:
+        self._aborted.wait(seconds)
+        self.check()
+
 
 model_cancellation: ContextVar[ModelCancellation | None] = ContextVar("model_cancellation", default=None)
 

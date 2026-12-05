@@ -203,6 +203,23 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(cache_output["accounting"]["total_tokens"], 0)
         self.assertEqual(load(root / "call_005/metadata.json")["validation"]["status"], "passed")
 
+    def test_design_with_extra_closing_brace_is_validated_and_saved_without_retry(self):
+        design = model()
+        raw = json.dumps({"design": design}) + "}"
+        transport = Capture([INTAKE, {"questions": [FIRST]}, FOLLOW, READY, dbms_choice(), raw])
+        agent = AgentService(self.config, LLMClient(self.config, transport))
+        session = agent.create(DESCRIPTION)
+        agent.answer(session.session_id, {FIRST: "1000"})
+        session = agent.answer(session.session_id, {FOLLOW_UP: "Yes"})
+
+        self.assertEqual(session.state, Stage.DESIGN_READY)
+        self.assertEqual(agent.get(session.session_id).design.model, design)
+        self.assertTrue(Path(session.design.artifacts["logical-schema.md"]).is_file())
+        self.assertEqual(len(transport.bodies), 6)
+        call = self.trace(session.session_id) / "04_design" / "call_001"
+        self.assertEqual(load(call / "output.json")["raw_content"], raw)
+        self.assertEqual(load(call / "metadata.json")["validation"]["status"], "passed")
+
     def test_abrupt_exit_keeps_input_and_resumes_with_a_new_call(self):
         script = """
 import os

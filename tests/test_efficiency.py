@@ -76,7 +76,7 @@ class EfficiencyTests(unittest.TestCase):
                 return json.dumps({"choices": [{"message": {"content": '{"ok":true}'}}],
                                    "usage": {"prompt_tokens": 10, "completion_tokens": 3}}).encode()
 
-        with patch("dba_agent.llm.urllib.request.urlopen", return_value=Response()):
+        with patch("dba_agent.llm.urllib.request.OpenerDirector.open", return_value=Response()):
             client = LLMClient(self.config)
             client.ask("intake", "intake", {})
         self.assertEqual(client.totals["total_tokens"], 13)
