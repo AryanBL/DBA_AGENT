@@ -17,7 +17,7 @@ from .docker_validation import docker_seed_validator
 from .interview import REQUIRED_CATEGORIES, validate_requirements
 from .llm import LLMClient, append_jsonl
 from .model import validate_dbms_choice, validate_design
-from .render import render_session, write_file
+from .render import render_session, version_directory, write_file, write_versions_index
 from .session import Session, SessionStore, Stage, StateError, now
 from .sql import execute_sqlite
 from .sql_validation import SQLArtifacts, SQLConflict, validate_sqlite_seed
@@ -99,7 +99,15 @@ class AgentService:
 
     def start(self, description: str) -> Session:
         """Save the user's opening input before starting any model calls."""
-        return self._save(Session(intake_text=description))
+        session = self._save(Session(intake_text=description))
+        self._initialize_outputs(session)
+        return session
+
+    def _initialize_outputs(self, session: Session) -> None:
+        session_dir = self.config.output_dir / session.session_id
+        self.llm.trace(session.session_id)
+        if not (session_dir / "versions" / "index.json").exists():
+            write_versions_index(session, session_dir)
 
     def create(self, description: str) -> Session:
         return self.advance(self.start(description).session_id)
@@ -146,6 +154,7 @@ class AgentService:
     def advance(self, session_id: str) -> Session:
         """Resume an incomplete model workflow from its saved input."""
         session = self.get(session_id)
+        self._initialize_outputs(session)
         pending = session.pending_model
         if pending.get("stage") == "revision":
             return self.revise(session_id, pending["payload"]["request"])
@@ -366,7 +375,7 @@ class AgentService:
                 raise StateError(f"SQL failed validation after {max_attempts} attempt(s): {last_error}")
 
         check_model_cancellation()
-        path = self.config.output_dir / session.session_id / f"v{session.active_version}"
+        path = version_directory(self.config.output_dir / session.session_id, session.design)
         for file, source in artifacts.sources.items():
             label = f"{file}.sql"
             session.design.artifacts[label] = str(write_file(path / label, source))
@@ -452,7 +461,7 @@ class AgentService:
     def _generated_files(self, session: Session) -> tuple[Path, Path]:
         if session.state != Stage.SQL_GENERATED:
             raise StateError("Generate both schema.sql and seed.sql with the sql command before execution.")
-        folder = self.config.output_dir / session.session_id / f"v{session.active_version}"
+        folder = version_directory(self.config.output_dir / session.session_id, session.design)
         paths = (folder / "schema.sql", folder / "seed.sql")
         for path in paths:
             if session.design.artifacts.get(path.name) != str(path) or not path.is_file() or not path.read_bytes().strip():

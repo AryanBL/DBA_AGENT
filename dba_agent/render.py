@@ -1,10 +1,11 @@
 """Deterministic Markdown renderers; always derive documentation from structured state."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
-from .session import Session
+from .session import DesignVersion, Session, atomic_write
 
 
 def write_file(path: Path, content: str) -> Path:
@@ -109,9 +110,36 @@ def changelog_markdown(history: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def version_directory(session_dir: Path, version: DesignVersion) -> Path:
+    name = f"v{version.number}"
+    legacy = session_dir / name
+    if version.artifacts.get("requirements.md") == str(legacy / "requirements.md"):
+        return legacy
+    return session_dir / "versions" / name
+
+
+def write_versions_index(session: Session, session_dir: Path) -> None:
+    revisions = {event["to"]: event for event in session.revision_history}
+    entries = []
+    for version in session.versions:
+        if not version.artifacts:
+            continue
+        directory = version_directory(session_dir, version)
+        entry = {"number": version.number, "directory": directory.relative_to(session_dir).as_posix()}
+        if version.number in revisions:
+            event = revisions[version.number]
+            entry.update(request=event["request"], reason=event["reason"])
+        entries.append(entry)
+    index = {"active_version": session.active_version if session.design.artifacts else None, "versions": entries}
+    path = session_dir / "versions" / "index.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(path, json.dumps(index, indent=2, ensure_ascii=False) + "\n")
+
+
 def render_session(session: Session, root: Path) -> dict[str, str]:
     """Writes all non-SQL artifacts into version-specific output, avoiding stale files."""
-    version_dir = root / session.session_id / f"v{session.active_version}"
+    session_dir = root / session.session_id
+    version_dir = version_directory(session_dir, session.design)
     model = session.design.model
     files = {
         "requirements.md": session.requirements_markdown(),
@@ -124,5 +152,6 @@ def render_session(session: Session, root: Path) -> dict[str, str]:
     for name, content in files.items():
         write_file(version_dir / name, content)
         session.design.artifacts[name] = str(version_dir / name)
-    write_file(root / session.session_id / "changelog.md", changelog_markdown(session.revision_history))
+    write_file(session_dir / "changelog.md", changelog_markdown(session.revision_history))
+    write_versions_index(session, session_dir)
     return {key: str(version_dir / key) for key in files}

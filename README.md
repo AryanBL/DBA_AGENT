@@ -113,7 +113,7 @@ python -m dba_agent.cli answer SESSION_UUID
 # 3. Answer at least one follow-up round; repeat until DESIGN_READY
 python -m dba_agent.cli answer SESSION_UUID
 
-# 4. Read the six generated Markdown documents under output/SESSION_UUID/v1/
+# 4. Read the six generated Markdown documents under output/SESSION_UUID/versions/v1/
 python -m dba_agent.cli status SESSION_UUID
 
 # 5. Optional: change the design in natural language
@@ -152,18 +152,20 @@ output/
   sql-validation.jsonl                  # SQL validation errors, if any
   <uuid>/
     changelog.md
-    v1/
-      requirements.md
-      dbms-choice.md
-      conceptual-model.md
-      logical-schema.md
-      normalization.md
-      assumptions.md
-      schema.sql                       # only after approval and SQL command
-      seed.sql
-    v2/                                 # appears following a revision
-      ... six revised Markdown files
-      schema.sql / seed.sql             # regenerated only after v2 approval
+    versions/
+      index.json                        # active version, snapshot paths and revision requests
+      v1/
+        requirements.md
+        dbms-choice.md
+        conceptual-model.md
+        logical-schema.md
+        normalization.md
+        assumptions.md
+        schema.sql                      # only after approval and SQL command
+        seed.sql
+      v2/                               # appears following a revision
+        ... six revised Markdown files
+        schema.sql / seed.sql           # regenerated only after v2 approval
     trace/
       manifest.json
       01_intake/call_001/
@@ -201,6 +203,8 @@ output/
           final/scripts.json
         execution/attempt_001/result.json
 ```
+
+The versions index starts empty. The first completed design publishes `versions/v1/`, and each successful revision adds the next numbered folder. Index paths are relative to the session output directory. Running `continue` on an older session indexes its existing `v1/`, `v2/`, and later folders in place. In the terminal, `/review` lists files from every version, newest first.
 
 Trace folders appear as the workflow reaches each step. The manifest identifies the session, trace format version, and stage folders. References between trace files are relative to the session's `trace/` directory. Paths under `published_artifacts` are the application paths of the generated files.
 

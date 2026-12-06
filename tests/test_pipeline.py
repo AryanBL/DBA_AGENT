@@ -120,7 +120,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_generation_then_separate_real_sqlite_verification(self):
         agent, session = self.through_design()
-        folder = self.cfg.output_dir / session.session_id / "v1"
+        folder = self.cfg.output_dir / session.session_id / "versions" / "v1"
         for name in ("requirements.md", "dbms-choice.md", "conceptual-model.md", "logical-schema.md", "normalization.md", "assumptions.md"):
             self.assertTrue((folder / name).exists(), name)
         self.assertIn("erDiagram", (folder / "conceptual-model.md").read_text())
@@ -158,6 +158,39 @@ class PipelineTests(unittest.TestCase):
         self.assertRegex(automatic_path.name, r"^dba_customers_v1_[a-f0-9]{8}\.sqlite$")
         self.assertEqual(automatic["counts"], result["counts"])
 
+    def test_new_session_has_trace_and_empty_version_history(self):
+        agent, _ = self.service([])
+        session = agent.start("Customers place orders")
+        root = self.cfg.output_dir / session.session_id
+        self.assertTrue((root / "trace" / "manifest.json").is_file())
+        self.assertEqual(json.loads((root / "versions" / "index.json").read_text()),
+                         {"active_version": None, "versions": []})
+
+    def test_resumed_legacy_design_keeps_sql_and_indexes_new_revision(self):
+        agent, session = self.through_design()
+        root = self.cfg.output_dir / session.session_id
+        legacy = root / "v1"
+        (root / "versions" / "v1").rename(legacy)
+        index = root / "versions" / "index.json"
+        index.unlink()
+        for name in session.design.artifacts:
+            session.design.artifacts[name] = str(legacy / name)
+        agent.store.save(session)
+
+        agent.advance(session.session_id)
+        self.assertEqual(json.loads(index.read_text())["versions"], [{"number": 1, "directory": "v1"}])
+        agent.approve(session.session_id)
+        agent.llm.transport = ScriptedTransport([self.sql])
+        self.assertEqual(Path(agent.generate_sql(session.session_id)["schema"]).parent, legacy)
+        self.assertTrue(agent.verify_sqlite(session.session_id)["verified_sqlite"])
+        agent.llm.transport = ScriptedTransport([{"reason": "Record currency", "requirements": REQUIREMENTS,
+                                                  "design": {**model(), "assumptions": ["All amounts are USD"]}}])
+        agent.revise(session.session_id, "Use USD")
+        self.assertEqual([v["directory"] for v in json.loads(index.read_text())["versions"]],
+                         ["v1", "versions/v2"])
+        self.assertTrue((legacy / "schema.sql").is_file())
+        self.assertFalse((root / "versions" / "v2" / "schema.sql").exists())
+
     def test_revision_creates_new_version_and_invalidates_approval(self):
         agent, session = self.through_design()
         agent.approve(session.session_id)
@@ -168,8 +201,15 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(revised.active_version, 2)
         self.assertIsNone(revised.approval_version)
         self.assertEqual(revised.state, Stage.DESIGN_READY)
-        self.assertTrue((self.cfg.output_dir / revised.session_id / "v1" / "conceptual-model.md").exists())
-        self.assertIn("email", (self.cfg.output_dir / revised.session_id / "v2" / "logical-schema.md").read_text())
+        root = self.cfg.output_dir / revised.session_id
+        index = json.loads((root / "versions" / "index.json").read_text())
+        self.assertEqual(index, {"active_version": 2, "versions": [
+            {"number": 1, "directory": "versions/v1"},
+            {"number": 2, "directory": "versions/v2", "request": "Add optional customer email",
+             "reason": "Customer email needed"},
+        ]})
+        self.assertNotIn("email", (root / "versions" / "v1" / "logical-schema.md").read_text())
+        self.assertIn("email", (root / "versions" / "v2" / "logical-schema.md").read_text())
         self.assertIn("optional customer email", (self.cfg.output_dir / revised.session_id / "changelog.md").read_text())
         with self.assertRaises(StateError):
             agent.generate_sql(session.session_id)
@@ -265,7 +305,9 @@ class PipelineTests(unittest.TestCase):
         agent, _ = self.service([
             intro, {"questions": ["How many customers?"]},
             {**self.assessment, "ready": False, "questions": ["Does an order need a customer?"]},
-            self.assessment, dbms_choice(), {"design": model()}, self.sql,
+            self.assessment, dbms_choice(), {"design": model()},
+            {"reason": "Specify currency", "requirements": REQUIREMENTS,
+             "design": {**model(), "assumptions": ["All amounts are USD"]}}, self.sql,
         ])
         async def exercise():
             app = Workspace(agent)
@@ -281,9 +323,15 @@ class PipelineTests(unittest.TestCase):
                 await send("1000")
                 await send("Yes")
                 self.assertEqual(app.session.state, Stage.DESIGN_READY)
+                await send("/revise Use USD for order amounts")
+                self.assertEqual(app.session.active_version, 2)
                 await send("/review")
+                self.assertEqual(app.artifacts[0][0], "v2/assumptions.md")
+                files = app.query_one("#files")
+                files.highlighted = next(i for i, (name, _) in enumerate(app.artifacts) if name == "v1/assumptions.md")
                 await pilot.press("enter")
                 self.assertIsInstance(app.screen, Preview)
+                self.assertIn("Amounts are in a single currency", app.screen.content)
                 await pilot.press("escape")
                 app.query_one(Composer).focus()
                 await send("/approve")
@@ -413,6 +461,9 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(StateError):
             agent.revise(session.session_id, "add new entity")
         self.assertEqual(agent.get(session.session_id).active_version, 1)
+        versions = self.cfg.output_dir / session.session_id / "versions"
+        self.assertEqual(json.loads((versions / "index.json").read_text())["active_version"], 1)
+        self.assertFalse((versions / "v2").exists())
 
     def test_sql_repair_appends_seed_for_missing_table(self):
         agent, session = self.through_design()
@@ -462,7 +513,7 @@ class PipelineTests(unittest.TestCase):
             agent.generate_sql(session.session_id)
         self.assertIn("patch_error", agent.llm.records[-1]["input"])
         self.assertEqual(agent.get(session.session_id).state, Stage.APPROVED)
-        folder = self.cfg.output_dir / session.session_id / "v1"
+        folder = self.cfg.output_dir / session.session_id / "versions" / "v1"
         self.assertFalse((folder / "schema.sql").exists())
         self.assertFalse((folder / "seed.sql").exists())
 
