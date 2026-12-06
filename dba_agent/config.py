@@ -28,7 +28,7 @@ _load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 @dataclass(frozen=True)
 class Config:
-    base_url: str = "https://api.gapgpt.app/v1"
+    base_url: str = "https://api.gapgpt.ir/v1"
     model: str = "gapgpt-deepseek-v4.1-flash"
     api_key: str = field(default="", repr=False)
     state_dir: Path = Path(".dba_agent/sessions")

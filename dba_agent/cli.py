@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from .config import Config
 from .service import AgentService
@@ -20,7 +21,11 @@ def show(session) -> None:
         for i, question in enumerate(session.pending_questions, 1):
             print(f"  {i}. {question}")
     elif session.state == Stage.DESIGN_READY:
-        print("\nDesign documents generated. Review output/<session-id>/v<version>/ and then revise or approve.")
+        requirements = session.design.artifacts.get("requirements.md")
+        if requirements:
+            print(f"\nReview the design in {Path(requirements).parent}, then revise or approve.")
+        else:
+            print(f"Run continue {session.session_id} to publish the design documents.")
     elif session.state == Stage.APPROVED:
         print("\nApproved. Run the sql command to generate SQL.")
     elif session.state == Stage.SQL_GENERATED:
