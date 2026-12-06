@@ -58,6 +58,15 @@ Set `DBA_AGENT_REASONING_EFFORT` in your local `.env` and restart the app to cha
 
 `DBA_AGENT_CONNECT_TIMEOUT` sets the socket timeout for connection setup, including the TLS handshake. It defaults to 15 seconds and is capped by `DBA_AGENT_TIMEOUT`, which applies after the connection is established. If TLS stalls on a direct connection, the client tries another DNS address when available. Connection failures pause briefly before retrying. Use `/continue` to resend saved input after connectivity returns.
 
+Run the gateway diagnostic from the same terminal or environment as the agent:
+
+```bash
+python check_gateway.py
+python check_gateway.py --chat
+```
+
+The first command reports DNS, TCP, and TLS results for each resolved address and makes an unauthenticated GET to the gateway. Any HTTP status confirms HTTPS reachability. The second command sends a small completion with the configured model and credentials, if set, and requires a valid chat response. Use `--timeout 30` to test a longer connection setup timeout.
+
 On HTTP 429, the client honors the gateway's `Retry-After` header within the configured attempt limit. Without a usable header, it waits 30 seconds before a retry and doubles the wait for subsequent rate limits up to two minutes. If the gateway asks for a longer wait, the client reports it so you can resume the saved stage after that wait.
 
 ## Token efficiency and usage
@@ -72,7 +81,7 @@ Completed requirements replace intake in later stages. Design and revision calls
 
 During SQL generation, the selected engine runs the schema and seed in a fresh database with constraints enabled. SQLite also checks stored values against common declared types. On failure the model receives the database error, the affected statements, and any related definitions. The first repair call gives the full patch instructions. Later calls use a shorter prompt. The program applies only patches to the listed statement IDs and tests the complete pair again. `DBA_AGENT_MAX_SQL_ATTEMPTS` bounds generation and repair attempts. `DBA_AGENT_LLM_ATTEMPTS` bounds retries for network, JSON, and response validation errors.
 
-Server validation uses a disposable Docker container with temporary credentials. Validation and automatic execution both run `docker image ls` to find a compatible local image. They accept versioned tags and prefer MySQL to MariaDB when both are installed. Set `DBA_AGENT_SQL_VALIDATION_IMAGE` to select a specific already-local image for both steps. SQL Server requires `ACCEPT_EULA=Y` in the app's environment. SQLite validation runs in memory.
+Server validation uses a disposable Docker container with temporary credentials. Validation and automatic execution both run `docker image ls` to find a compatible local image. They accept versioned tags and prefer MySQL to MariaDB when both are installed. Set `DBA_AGENT_SQL_VALIDATION_IMAGE` to select a specific already-local image for both steps. SQL Server validation passes `ACCEPT_EULA=Y` to its disposable container. SQL Server execution passes `ACCEPT_EULA=Y` to its container. SQLite validation runs in memory.
 
 The cache lives only in the current `LLMClient` process. Keys hash actual serialized inputs, prompt contents, stage, model, base URL and credential identity. Service calls additionally hash full requirements, DBMS choice, authoritative design and version without transmitting that context. Changed inputs cannot hit the old entry. Cached JSON is revalidated and copied before returning. Invalid stage responses are excluded, and failed SQL validation clears the cache. Set `DBA_AGENT_CACHE_ENABLED=0` to disable it. The request temperature is 0.5, so repeated requests can produce different responses.
 
