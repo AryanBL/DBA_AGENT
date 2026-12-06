@@ -1,0 +1,45 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "DBA Agent: Debug LLM call (new session)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "dba_agent.cli",
+      "args": [
+        "new",
+        "${input:systemDescription}"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "envFile": "${workspaceFolder}/.env",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "DBA Agent: Debug LLM call (continue session)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "dba_agent.cli",
+      "args": [
+        "continue",
+        "${input:sessionId}"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "envFile": "${workspaceFolder}/.env",
+      "cwd": "${workspaceFolder}"
+    }
+  ],
+  "inputs": [
+    {
+      "id": "systemDescription",
+      "type": "promptString",
+      "description": "System description to start the LLM workflow"
+    },
+    {
+      "id": "sessionId",
+      "type": "promptString",
+      "description": "Session UUID to resume"
+    }
+  ]
+}
