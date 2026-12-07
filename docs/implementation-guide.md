@@ -287,7 +287,7 @@ The last command creates SQL for whichever DBMS the model chose. After both file
 
 ## 12. Observability, testing, and reliability
 
-The default state folder is `.dba_agent/sessions/`; generated files and logs are stored under `output/`. All six initial design docs appear under `output/<uuid>/v1/`; revisions create `v2`, `v3`, etc. `changelog.md` sits under the session output root, while `llm-calls.jsonl` and `sql-validation.jsonl` sit at the global output root.
+The default state folder is `.dba_agent/sessions/`; generated files and logs are stored under `output/`. All six initial design docs appear under `output/<uuid>/versions/v1/`; revisions create `v2`, `v3`, etc. `changelog.md` sits under the session output root, while `llm-calls.jsonl` and `sql-validation.jsonl` sit at the global output root.
 
 Run `python -m unittest discover -v`. The included offline tests cover the session JSON round-trip, minimum follow-up, agent-controlled completeness, approval invalidation, invalid/unsafe session IDs, a complete six-stage scripted pipeline, SQL generation only after approval, genuine SQLite catalog comparison, foreign-key enforcement and seed counts, revision propagation into a new version, rejection of invalid revised schemas, and bounded SQL repair when a seed misses a table.
 

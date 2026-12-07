@@ -414,7 +414,11 @@ class Workspace(App):
                 await self.message("user", session.pending_model["payload"]["request"])
         self.query_one("#stage", Static).update(Text(f"{session.state.value.replace('_', ' ')}  /  v{session.active_version}  /  {session.dbms_choice.get('selected', 'DBMS pending')}"))
         self.query_one("#session-info", Static).update(Text(f"Session\n{session.session_id}"))
-        self.artifacts = sorted(session.design.artifacts.items())
+        self.artifacts = [
+            (f"v{version.number}/{name}", path)
+            for version in reversed(session.versions)
+            for name, path in sorted(version.artifacts.items())
+        ]
         files = self.query_one("#files", OptionList)
         files.clear_options()
         files.add_options([Text(name) for name, _ in self.artifacts])

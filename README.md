@@ -58,6 +58,15 @@ Set `DBA_AGENT_REASONING_EFFORT` in your local `.env` and restart the app to cha
 
 `DBA_AGENT_CONNECT_TIMEOUT` sets the socket timeout for connection setup, including the TLS handshake. It defaults to 15 seconds and is capped by `DBA_AGENT_TIMEOUT`, which applies after the connection is established. If TLS stalls on a direct connection, the client tries another DNS address when available. Connection failures pause briefly before retrying. Use `/continue` to resend saved input after connectivity returns.
 
+Run the gateway diagnostic from the same terminal or environment as the agent:
+
+```bash
+python check_gateway.py
+python check_gateway.py --chat
+```
+
+The first command reports DNS, TCP, and TLS results for each resolved address and makes an unauthenticated GET to the gateway. Any HTTP status confirms HTTPS reachability. The second command sends a small completion with the configured model and credentials, if set, and requires a valid chat response. Use `--timeout 30` to test a longer connection setup timeout.
+
 On HTTP 429, the client honors the gateway's `Retry-After` header within the configured attempt limit. Without a usable header, it waits 30 seconds before a retry and doubles the wait for subsequent rate limits up to two minutes. If the gateway asks for a longer wait, the client reports it so you can resume the saved stage after that wait.
 
 ## Token efficiency and usage
@@ -72,7 +81,7 @@ Completed requirements replace intake in later stages. Design and revision calls
 
 During SQL generation, the selected engine runs the schema and seed in a fresh database with constraints enabled. SQLite also checks stored values against common declared types. On failure the model receives the database error, the affected statements, and any related definitions. The first repair call gives the full patch instructions. Later calls use a shorter prompt. The program applies only patches to the listed statement IDs and tests the complete pair again. `DBA_AGENT_MAX_SQL_ATTEMPTS` bounds generation and repair attempts. `DBA_AGENT_LLM_ATTEMPTS` bounds retries for network, JSON, and response validation errors.
 
-Server validation uses a disposable Docker container with temporary credentials. Validation and automatic execution both run `docker image ls` to find a compatible local image. They accept versioned tags and prefer MySQL to MariaDB when both are installed. Set `DBA_AGENT_SQL_VALIDATION_IMAGE` to select a specific already-local image for both steps. SQL Server requires `ACCEPT_EULA=Y` in the app's environment. SQLite validation runs in memory.
+Server validation uses a disposable Docker container with temporary credentials. Validation and automatic execution both run `docker image ls` to find a compatible local image. They accept versioned tags and prefer MySQL to MariaDB when both are installed. Set `DBA_AGENT_SQL_VALIDATION_IMAGE` to select a specific already-local image for both steps. SQL Server validation passes `ACCEPT_EULA=Y` to its disposable container. SQL Server execution passes `ACCEPT_EULA=Y` to its container. SQLite validation runs in memory.
 
 The cache lives only in the current `LLMClient` process. Keys hash actual serialized inputs, prompt contents, stage, model, base URL and credential identity. Service calls additionally hash full requirements, DBMS choice, authoritative design and version without transmitting that context. Changed inputs cannot hit the old entry. Cached JSON is revalidated and copied before returning. Invalid stage responses are excluded, and failed SQL validation clears the cache. Set `DBA_AGENT_CACHE_ENABLED=0` to disable it. The request temperature is 0.5, so repeated requests can produce different responses.
 
@@ -113,7 +122,7 @@ python -m dba_agent.cli answer SESSION_UUID
 # 3. Answer at least one follow-up round; repeat until DESIGN_READY
 python -m dba_agent.cli answer SESSION_UUID
 
-# 4. Read the six generated Markdown documents under output/SESSION_UUID/v1/
+# 4. Read the six generated Markdown documents under output/SESSION_UUID/versions/v1/
 python -m dba_agent.cli status SESSION_UUID
 
 # 5. Optional: change the design in natural language
@@ -152,18 +161,20 @@ output/
   sql-validation.jsonl                  # SQL validation errors, if any
   <uuid>/
     changelog.md
-    v1/
-      requirements.md
-      dbms-choice.md
-      conceptual-model.md
-      logical-schema.md
-      normalization.md
-      assumptions.md
-      schema.sql                       # only after approval and SQL command
-      seed.sql
-    v2/                                 # appears following a revision
-      ... six revised Markdown files
-      schema.sql / seed.sql             # regenerated only after v2 approval
+    versions/
+      index.json                        # active version, snapshot paths and revision requests
+      v1/
+        requirements.md
+        dbms-choice.md
+        conceptual-model.md
+        logical-schema.md
+        normalization.md
+        assumptions.md
+        schema.sql                      # only after approval and SQL command
+        seed.sql
+      v2/                               # appears following a revision
+        ... six revised Markdown files
+        schema.sql / seed.sql           # regenerated only after v2 approval
     trace/
       manifest.json
       01_intake/call_001/
@@ -201,6 +212,8 @@ output/
           final/scripts.json
         execution/attempt_001/result.json
 ```
+
+The versions index starts empty. The first completed design publishes `versions/v1/`, and each successful revision adds the next numbered folder. Index paths are relative to the session output directory. Running `continue` on an older session indexes its existing `v1/`, `v2/`, and later folders in place. In the terminal, `/review` lists files from every version, newest first.
 
 Trace folders appear as the workflow reaches each step. The manifest identifies the session, trace format version, and stage folders. References between trace files are relative to the session's `trace/` directory. Paths under `published_artifacts` are the application paths of the generated files.
 

@@ -24,7 +24,7 @@ The interview remains in `INTERVIEWING` for additional rounds. A successful revi
 
 `Session` stores the original description, interview rounds, consolidated requirements and latest DBMS choice. `DesignVersion.model` stores tables, columns, keys, constraints, indexes, relationships, functional dependencies, normal-form claims, assumptions, ambiguities and business rules. The deterministic renderers produce documentation from this state. SQL is synthesized using an LLM from the approved structured model and checked separately.
 
-All generated Markdown files go into `output/<session-id>/v<version>/`. After approval, SQL for that version is added to that directory. `output/<session-id>/changelog.md` documents versions. `output/llm-calls.jsonl` stores an entry per LLM call attempt, including inputs, outputs or errors. The durable JSON state is stored in `.dba_agent/sessions/<uuid>.json` using atomic replacement.
+All generated Markdown files go into `output/<session-id>/versions/v<version>/`. After approval, SQL for that version is added to that directory. `versions/index.json` identifies the active design and each published snapshot. `output/<session-id>/changelog.md` records revision details. `output/llm-calls.jsonl` stores an entry per LLM call attempt, including inputs, outputs or errors. The durable JSON state is stored in `.dba_agent/sessions/<uuid>.json` using atomic replacement.
 
 ## Approved-version invariant
 

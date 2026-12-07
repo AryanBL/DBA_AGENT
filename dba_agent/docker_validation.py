@@ -1,7 +1,6 @@
 """Validate generated server SQL in fresh databases inside a disposable local container."""
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 from contextlib import contextmanager
@@ -87,7 +86,7 @@ class DockerSeedValidator:
 
     def _run(self, database: str, source: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:
         command, env = database_command(self.dbms, self.container, self.executable, database,
-                                        self.username, self.password)
+                                        self.username, self.password, sql_server_host="tcp:127.0.0.1,1433")
         if self.dbms == "SQL Server":
             # The password belongs only to this temporary container. Pass it explicitly
             # because -X1 suppresses environment variables for sqlcmd.
@@ -149,8 +148,6 @@ class DockerSeedValidator:
 
 @contextmanager
 def docker_seed_validator(dbms: str, image: str):
-    if dbms == "SQL Server" and os.getenv("ACCEPT_EULA") != "Y":
-        raise StateError("SQL Server validation requires ACCEPT_EULA=Y to run the selected image.")
     image = local_database_image(dbms, image)
     name = f"dba-agent-validation-{uuid4().hex}"
     password = f"Dba!9{uuid4().hex}"

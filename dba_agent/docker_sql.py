@@ -69,14 +69,15 @@ def database_client(dbms: str, container: str) -> str:
 
 
 def database_command(dbms: str, container: str, executable: str, database: str,
-                     username: str, password: str) -> tuple[list[str], dict[str, str]]:
+                     username: str, password: str, *,
+                     sql_server_host: str = "tcp:127.0.0.1,1433") -> tuple[list[str], dict[str, str]]:
     secret_name = ("SQLCMDPASSWORD" if dbms == "SQL Server" else
                    "PGPASSWORD" if dbms == "PostgreSQL" else "MYSQL_PWD")
     environment = os.environ.copy()
     environment[secret_name] = password
     command = ["docker", "exec", "-i", "-e", secret_name, container, executable]
     if dbms == "SQL Server":
-        command += ["-S", "localhost", "-d", database, "-U", username, "-b", "-C", "-x", "-i", "/dev/stdin"]
+        command += ["-S", sql_server_host, "-d", database, "-U", username, "-b", "-C", "-x", "-i", "/dev/stdin"]
     elif dbms == "PostgreSQL":
         command += ["-X", "-v", "ON_ERROR_STOP=1", "-h", "localhost", "-d", database,
                     "-U", username, "-f", "/dev/stdin"]
@@ -105,7 +106,7 @@ def _inspection_commands(schema: Path, dbms: str, container: str, client: str,
         command += ["--protocol=tcp", "--host=127.0.0.1", f"--user={username}", f"--database={database}", "-p", "-e"]
         tables = "SHOW FULL TABLES WHERE Table_type = 'BASE TABLE';"
     else:
-        command += ["-S", "localhost", "-d", database, "-U", username, "-b", "-C", "-x", "-Q"]
+        command += ["-S", "tcp:127.0.0.1,1433", "-d", database, "-U", username, "-b", "-C", "-x", "-Q"]
         tables = ("SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES "
                   "WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY 1, 2;")
     rows = f"SELECT TOP (10) * FROM {table};" if dbms == "SQL Server" else f"SELECT * FROM {table} LIMIT 10;"
@@ -193,8 +194,6 @@ def provision_docker_sql(schema: Path, seed: Path, *, dbms: str, database: str,
         raise StateError("Use a database username of up to 32 letters, digits, or underscores, starting with a letter or underscore.")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", database):
         raise StateError("Use a database name of up to 63 letters, digits, or underscores, starting with a letter or underscore.")
-    if dbms == "SQL Server" and os.getenv("ACCEPT_EULA") != "Y":
-        raise StateError("SQL Server requires ACCEPT_EULA=Y in the application environment.")
     image = local_database_image(dbms, image_override)
     container = f"dba-agent-{database.replace('_', '-')}-{uuid4().hex[:8]}"
     admin_password = f"Dba!9{uuid4().hex}"
