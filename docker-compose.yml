@@ -1,0 +1,43 @@
+# DBA Agent — deploy the CLI in a container.
+#
+# Usage:
+#   docker compose build
+#   docker compose run --rm dba-agent                 # interactive workspace (TUI)
+#   docker compose run --rm dba-agent dba-agent --help
+#
+# See README-docker.md for the full guide.
+name: dba-agent
+
+services:
+  dba-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dba-agent-lab:0.2.0
+    working_dir: /app
+    # Required by the Textual full-screen workspace and by `docker exec -it`.
+    stdin_open: true
+    tty: true
+    init: true
+    environment:
+      # The Docker CLI inside the container talks to the host daemon socket below,
+      # so SQL validation and /execute-sql create real containers on the host.
+      DOCKER_HOST: unix:///var/run/docker.sock
+      PYTHONUNBUFFERED: "1"
+      TERM: ${TERM:-xterm-256color}
+    # Provider credentials and workflow settings (DBA_AGENT_BASE_URL, DBA_AGENT_MODEL,
+    # DBA_AGENT_API_KEY, DBA_AGENT_SQL_PASSWORD, ...). Copy .env.example to .env first.
+    # The file is injected as environment variables and is never baked into the image.
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      # Durable outputs: generated documents, traces, session state, logs.
+      - ./output:/app/output
+      - ./.dba_agent:/app/.dba_agent
+      # Host Docker daemon: needed for SQL validation and execution containers.
+      # NOTE: socket access is effectively root-equivalent on the host.
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Default command is the interactive workspace. Override it for one-off CLI runs:
+    #   docker compose run --rm dba-agent dba-agent new "A library tracks members..."
+    command: ["dba-agent"]

@@ -1,0 +1,37 @@
+# Version control and CI metadata
+.git/
+.gitignore
+.github/
+.vscode/
+.codex/
+.agents/
+.agent-cache/
+.aws/
+skills-lock.json
+
+# Python build/virtual environments
+venv/
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Runtime state and configuration (mounted at run time, never baked into the image)
+.dba_agent/
+output/
+.env
+.env.example
+Key.txt
+*.sqlite
+*.db
+
+# Local documentation artifacts and archives
+*.zip
+Repo-Link.txt
+DBA_Agent_Test_Scenarios_Updated/
+Implementation docs/
+docs/
